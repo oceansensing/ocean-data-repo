@@ -1,0 +1,386 @@
+# Publish this repository's data: built by the ocean map's pipeline, which keeps its documentation.
+# Secrets: PIPELINES_DEPLOY_KEY.
+
+name: Publish ocean data
+
+#   schedule:
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out the pipelines
+        uses: actions/checkout@v4
+        with:
+          repository: truedichotomy/ocean-backend
+          ref: main
+          path: site
+          ssh-key: ${{ secrets.PIPELINES_DEPLOY_KEY }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Decide what kind of run this is
+        id: mode
+        run: |
+          if [ "${{ github.event.schedule }}" = "25,45 * * * *" ]; then
+            echo "light=true" >> "$GITHUB_OUTPUT"
+            echo "A light run: storms and platforms only, everything else seeded."
+          else
+            echo "light=false" >> "$GITHUB_OUTPUT"
+            echo "A full run: every pipeline."
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Seed from the last publish
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p site/public/map
+          base=https://oceansensing.org/ocean-data-repo/map
+          got=0
+          # **The roots only — everything else is seeded from what these
+          # advertise**, by the step below. A hand-kept list of every
+          # published file is a list that falls behind its siblings, and it
+          # had: `sic-oisst.json` was never on it, so when PSL answered a
+          # rate limit the product had no previous file to keep and 404'd
+          # instead. The map offered "SIC (OISST)" against a file that had
+          # never existed, on every run since it was added, with a green
+          # deploy each time. A root is a file nothing else links to.
+          # **Asked of the contract rather than written out here**, because
+          # this list was kept by hand in two repositories and drifted. The
+          # anomaly shipped and `ssta-oisst.json` was never added, so every
+          # light run seeded a tree missing a required file and the publish
+          # was refused — measured 2026-08-13, 21 of the last 24 runs failed
+          # and the :25/:45 storm refreshes had not published since the day
+          # the anomaly landed. Silently, because the full run at :05 kept
+          # succeeding and masked it.
+          #
+          # The comment above already records this happening once, with
+          # `sic-oisst.json`, and the fix then was to add the missing name.
+          # That is the fix that does not hold. There is one array now and it
+          # sits next to the check that enforces it, so a root that must be
+          # seeded and a root that must be published cannot disagree.
+          # Captured rather than inlined into the loop: `$(...)` that fails
+          # expands to nothing, and a `for` over nothing seeds nothing and
+          # says so in neither the log nor the exit code — this step is
+          # continue-on-error by design, so the next thing to notice would be
+          # the contract refusing a tree with every root missing. An empty
+          # answer is now a sentence.
+          roots=$(node site/scripts/test-schema.mjs --roots) || roots=''
+          if [ -z "$roots" ]; then
+            echo "! could not ask the contract which files are roots" >&2
+          fi
+          for f in $roots; do
+            if curl -fsS --max-time 120 "$base/$f" -o "site/public/map/$f"; then
+              got=$((got + 1))
+            else
+              rm -f "site/public/map/$f"
+            fi
+          done
+          echo "seeded $got files from the previous publish"
+
+      - name: Install the ECMWF pipelines' dependency
+        if: steps.mode.outputs.light != 'true'
+        run: pip install -r site/scripts/requirements-wind.txt
+
+      - name: Storms, saildrones, gliders, Argo
+        working-directory: site
+        run: python3 scripts/fetch-ocean-assets.py
+
+      - name: Currents, surface and 60 m
+        if: steps.mode.outputs.light != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-currents.py
+
+      - name: Sea-surface temperature and salinity
+        if: steps.mode.outputs.light != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-ocean-fields.py
+
+      - name: 10 m wind and 2 m air temperature
+        if: steps.mode.outputs.light != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-wind.py
+
+      - name: Significant wave height
+        if: steps.mode.outputs.light != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-waves.py
+
+      - name: Backfill anything advertised but missing
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, urllib.request
+          BASE = 'https://oceansensing.org/ocean-data-repo/map'
+          d = pathlib.Path('site/public/map')
+
+          def grab(name):
+              """Fetch one published file, returning its header or None."""
+              try:
+                  with urllib.request.urlopen(f'{BASE}/{name}', timeout=120) as r:
+                      body = r.read()
+              except Exception as exc:
+                  print(f'  no previous {name} ({exc})')
+                  return None
+              (d / name).write_bytes(body)
+              doc = json.loads(body)
+              return (doc[0] if isinstance(doc, list) else doc)['header']
+
+          def header_of(doc):
+              """A velocity file is a two-element array; a scalar is an object.
+
+              Both carry the same header, and getting this wrong is how a
+              field's regions would be silently skipped while the currents'
+              were seeded.
+              """
+              return (doc[0] if isinstance(doc, list) else doc)['header']
+
+          def links(head):
+              for d_ in head.get('details', []):
+                  yield d_['url'].rsplit('/', 1)[-1]
+              for f_ in head.get('forecast', []):
+                  yield f_['url'].rsplit('/', 1)[-1]
+
+          # **What is on disk, not what the loop has visited.** Tracking the
+          # latter re-fetched six files that were already there, because the
+          # walk is alphabetical and `currents-60m.json` sorts before the
+          # regions it links to. Harmless while this ran before the pipelines;
+          # here it would have overwritten a freshly built grid with the
+          # previous publish's copy — a stale region under a current global,
+          # which is the one thing the whole seeding arrangement exists to
+          # avoid.
+          tried = set()
+
+          def missing(name):
+              """Fetch a link only if the pipelines did not already write it."""
+              if name in tried or (d / name).exists():
+                  return None
+              tried.add(name)
+              return grab(name)
+
+          got = 0
+          for stem in sorted(f.name for f in d.glob('*.json')):
+              try:
+                  head = header_of(json.loads((d / stem).read_text()))
+              except Exception:
+                  continue          # ocean-assets and argo carry no header
+              for name in links(head):
+                  # The frame or region first, then whatever *it* advertises:
+                  # a frame's regions carry its lead in their names, so only
+                  # the frame's own header knows them.
+                  sub = missing(name)
+                  if not sub:
+                      continue
+                  got += 1
+                  for deeper in links(sub):
+                      if missing(deeper):
+                          got += 1
+          print(f'backfilled {got} advertised file(s) the pipelines did not write')
+          PY
+
+      - name: Identify what the tiles will contain
+        id: model
+        working-directory: site
+        run: |
+          echo "run=$(python3 scripts/fetch-currents.py --run)" >> "$GITHUB_OUTPUT"
+          echo "currents=$(python3 scripts/fetch-currents.py --tile-key)" >> "$GITHUB_OUTPUT"
+          echo "fields=$(python3 scripts/fetch-ocean-fields.py --tile-key)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore current tiles
+        id: tiles
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            site/public/map/tiles
+            site/public/map/tiles-60m
+            site/public/map/tiles-f*h
+            site/public/map/tiles-60m-f*h
+          key: currents-tiles-v6-${{ steps.model.outputs.currents }}
+          restore-keys: ${{ steps.mode.outputs.light == 'true' && 'currents-tiles-v6-' || '' }}
+
+      - name: Build current tiles
+        id: build-tiles
+        if: steps.mode.outputs.light != 'true'
+          && steps.model.outputs.run != '' && steps.tiles.outputs.cache-hit != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-currents.py --tiles
+
+      - name: Keep the current tiles just built
+        if: steps.build-tiles.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            site/public/map/tiles
+            site/public/map/tiles-60m
+            site/public/map/tiles-f*h
+            site/public/map/tiles-60m-f*h
+          key: ${{ steps.tiles.outputs.cache-primary-key }}
+
+      - name: Restore field tiles
+        id: fieldtiles
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            site/public/map/tiles-sst-navy
+            site/public/map/tiles-sss-navy
+            site/public/map/tiles-sic-navy
+            site/public/map/tiles-sit-navy
+          key: field-tiles-v7-${{ steps.model.outputs.fields }}
+          restore-keys: ${{ steps.mode.outputs.light == 'true' && 'field-tiles-v7-' || '' }}
+
+      - name: Build field tiles
+        id: build-fieldtiles
+        if: steps.mode.outputs.light != 'true'
+          && steps.model.outputs.fields != '' && steps.fieldtiles.outputs.cache-hit != 'true'
+        working-directory: site
+        run: python3 scripts/fetch-ocean-fields.py --tiles
+
+      - name: Keep the field tiles just built
+        if: steps.build-fieldtiles.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            site/public/map/tiles-sst-navy
+            site/public/map/tiles-sss-navy
+            site/public/map/tiles-sic-navy
+            site/public/map/tiles-sit-navy
+          key: ${{ steps.fieldtiles.outputs.cache-primary-key }}
+
+      - name: Check the data against the published contract
+        working-directory: site
+        run: |
+          set -uo pipefail
+          # **Run inside `if`, not followed by `$?`.** The default shell here
+          # is `bash -e`, so a non-zero exit kills the step at the command
+          # itself — the handler below would never run, the log would never be
+          # printed and the annotation would never be written. A command in an
+          # `if` condition is exempt from errexit, which is what makes the
+          # verdict readable at all. Not piped into `tee` either: that reports
+          # tee's status, which is this repository's own documented trap and
+          # would turn a refusal into a green publish.
+          if node scripts/test-schema.mjs --quarantine > /tmp/contract.log 2>&1; then
+            verdict=0
+          else
+            verdict=1
+          fi
+          cat /tmp/contract.log
+          if [ "$verdict" -ne 0 ]; then
+            echo "::error::the contract refused the tree and nothing in it could be withdrawn"
+            exit 1
+          fi
+
+          # Withdrawals that take something away. A tile index whose hour is
+          # not its grid's is dropped, so the map 404s on the finer tier and
+          # falls back to the regional grid — the same picture, arrived at by
+          # something a person can see, instead of a frozen map.
+          # `|| true`, because the default shell is `bash -e` and a grep that
+          # matches nothing exits 1 — which is the *ordinary* case here, so
+          # without it the publish would fail exactly when there was nothing
+          # wrong to withdraw.
+          # Recorded as well as removed, because the gap guard below has to be
+          # able to tell a tier that was withdrawn *on purpose* from one that
+          # is missing because a restore failed. Those want opposite answers
+          # and the directory looks identical either way.
+          : > /tmp/withdrawn.txt
+          grep '^ACTION drop-tiles ' /tmp/contract.log 2>/dev/null | awk '{print $3}' | while read -r idx; do
+            dir="public/map/$(dirname "$idx")"
+            basename "$(dirname "$idx")" >> /tmp/withdrawn.txt
+            echo "::warning title=Tile tier withdrawn::$dir did not match its grid and was not published"
+            rm -rf "$dir"
+          done || true
+
+          # Withdrawals that take nothing away, because the layer is honest and
+          # merely behind: it states its own valid time, its tiles match it, and
+          # the map draws every layer with the hour it came from. Publishing it
+          # costs a second ESPC credit line, which is what the run stamp exists
+          # to explain. Not publishing it costs the whole map, which is what
+          # sixteen hours of this taught.
+          grep '^ACTION stale-layer ' /tmp/contract.log 2>/dev/null | cut -d' ' -f3- | while read -r what; do
+            echo "::warning title=Layer out of step::$what — published with its own valid time rather than held back"
+          done || true
+
+          # And prove what is left stands up. Quarantine again rather than the
+          # blocking mode: the announced problems are still there on purpose, so
+          # a blocking pass would simply refuse everything a second time. What
+          # this asks is whether the *withdrawals* broke anything new — a grid
+          # left advertising a tile index that is now gone, say.
+          if node scripts/test-schema.mjs --quarantine > /tmp/contract2.log 2>&1; then
+            cat /tmp/contract2.log
+          else
+            cat /tmp/contract2.log
+            echo "::error::withdrawing what the contract named did not leave a publishable tree"
+            exit 1
+          fi
+
+      - name: Refuse to publish a light run with no tiles
+        id: gap
+        run: |
+          set -uo pipefail
+          publish=true
+          if [ "${{ steps.mode.outputs.light }}" = "true" ]; then
+            for d in tiles tiles-60m tiles-sst-navy; do
+              # **Withdrawn on purpose is not the same as missing**, and this
+              # guard could not tell them apart the first time the quarantine
+              # ran: it dropped two mismatched tiers exactly as intended, this
+              # saw empty directories, refused the publish, and the map stayed
+              # sixteen hours stale to avoid a fallback it had just been asked
+              # for. The rule below was written for a *failed restore*; that
+              # reasoning still holds and this case is simply not it.
+              if grep -qx "$d" /tmp/withdrawn.txt 2>/dev/null; then
+                echo "::notice::$d was withdrawn by the contract on purpose — publishing without it, the map falls back to the coarse grid"
+                continue
+              fi
+              if [ ! -d "site/public/map/$d" ] || [ -z "$(ls -A "site/public/map/$d" 2>/dev/null)" ]; then
+                echo "::warning::$d is empty — skipping this light publish rather than"
+                echo "::warning::deploying a tree without it. The :05 run rebuilds."
+                publish=false
+              fi
+            done
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "publishing: $publish"
+
+      - name: Assemble the site
+        if: steps.gap.outputs.publish == 'true'
+        run: |
+          mkdir -p out/map
+          cp -r map/. out/map/
+          cp -r site/public/map/. out/map/
+          # Pages runs Jekyll otherwise, which would ignore anything starting
+          # with an underscore and slow the upload down for no reason.
+          touch out/.nojekyll
+          cp README.md out/index.md
+          du -sh out out/map
+          find out -name index.json | wc -l | xargs echo "tile indexes:"
+
+      - uses: actions/configure-pages@v5
+        if: steps.gap.outputs.publish == 'true'
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.gap.outputs.publish == 'true'
+        with:
+          path: out
+      - id: deploy
+        if: steps.gap.outputs.publish == 'true'
+        uses: actions/deploy-pages@v4
